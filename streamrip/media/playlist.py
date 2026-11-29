@@ -91,6 +91,9 @@ class PendingPlaylistTrack(Pending):
             self.folder,
             embedded_cover_path,
             self.db,
+            client=self.client,
+            item_id=self.id,
+            quality=quality,
         )
 
     async def _download_cover(self, covers: Covers, folder: str) -> str | None:
