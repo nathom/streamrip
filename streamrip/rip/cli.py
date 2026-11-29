@@ -80,6 +80,12 @@ def coro(f):
     default=False,
 )
 @click.option(
+    "--retry-lower-quality",
+    help="If a track fails to download, retry it at each lower quality until one succeeds",
+    is_flag=True,
+    default=False,
+)
+@click.option(
     "-v",
     "--verbose",
     help="Enable verbose output (debug mode)",
@@ -87,7 +93,16 @@ def coro(f):
 )
 @click.pass_context
 def rip(
-    ctx, config_path, folder, no_db, quality, codec, no_progress, no_ssl_verify, verbose
+    ctx,
+    config_path,
+    folder,
+    no_db,
+    quality,
+    codec,
+    no_progress,
+    no_ssl_verify,
+    retry_lower_quality,
+    verbose,
 ):
     """Streamrip: the all in one music downloader."""
     global logger
@@ -160,6 +175,9 @@ def rip(
 
     if no_ssl_verify:
         c.session.downloads.verify_ssl = False
+
+    if retry_lower_quality:
+        c.session.downloads.retry_lower_quality = True
 
     ctx.obj["config"] = c
 

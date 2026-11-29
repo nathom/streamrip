@@ -203,6 +203,10 @@ class DownloadsConfig:
     # Verify SSL certificates for API connections
     # Set to false if you encounter SSL certificate verification errors (not recommended)
     verify_ssl: bool
+    # If a track fails to download at the requested quality, retry it at
+    # each lower quality until one succeeds.
+    # Defaults to false so config files without this key still load.
+    retry_lower_quality: bool = False
 
 
 @dataclass(slots=True)

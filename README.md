@@ -104,6 +104,12 @@ rip --quality 3 url https://tidal.com/browse/album/147569387
 
 > Using `4` is generally a waste of space. It is impossible for humans to perceive the difference between sampling rates higher than 44.1 kHz. It may be useful if you're processing/slowing down the audio.
 
+If a track fails to download at the requested quality (for example, a broken hi-res stream), use `--retry-lower-quality` to retry it at each lower quality until one succeeds. It can be enabled permanently with `retry_lower_quality = true` in the `[downloads]` section of the config.
+
+```bash
+rip --retry-lower-quality url https://open.qobuz.com/album/0060253780968
+```
+
 Search for playlists matching `rap` on Tidal
 
 ```bash

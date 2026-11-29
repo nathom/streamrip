@@ -30,6 +30,12 @@ class Track(Media):
     # change?
     download_path: str = ""
     is_single: bool = False
+    # Used to request a lower quality stream when `retry_lower_quality` is enabled
+    client: Client | None = None
+    item_id: str | None = None
+    quality: int | None = None
+    # Set when every download attempt failed; postprocess is skipped
+    failed: bool = False
 
     async def preprocess(self):
         self._set_download_path()
@@ -38,43 +44,94 @@ class Track(Media):
             add_title(self.meta.title)
 
     async def download(self):
-        # TODO: progress bar description
         async with global_download_semaphore(self.config.session.downloads):
-            with get_progress_callback(
-                self.config.session.cli.progress_bars,
-                await self.downloadable.size(),
-                f"Track {self.meta.tracknumber}",
-            ) as callback:
-                try:
-                    await self.downloadable.download(self.download_path, callback)
-                    retry = False
-                except Exception as e:
-                    logger.error(
-                        f"Error downloading track '{self.meta.title}', retrying: {e}"
-                    )
-                    retry = True
-
-            if not retry:
+            if await self._try_download("") or await self._try_download(" (retry)"):
                 return
 
+            if (
+                self.config.session.downloads.retry_lower_quality
+                and await self._retry_lower_quality()
+            ):
+                return
+
+            logger.error(
+                f"Persistent error downloading track '{self.meta.title}', skipping"
+            )
+            self._remove_partial_file()
+            self.failed = True
+            self.db.set_failed(self.downloadable.source, "track", self.meta.info.id)
+
+    async def _try_download(self, label: str) -> bool:
+        """Download `self.downloadable` to `self.download_path`. Returns success."""
+        try:
+            size = await self.downloadable.size()
             with get_progress_callback(
                 self.config.session.cli.progress_bars,
-                await self.downloadable.size(),
-                f"Track {self.meta.tracknumber} (retry)",
+                size,
+                f"Track {self.meta.tracknumber}{label}",
             ) as callback:
-                try:
-                    await self.downloadable.download(self.download_path, callback)
-                except Exception as e:
-                    logger.error(
-                        f"Persistent error downloading track '{self.meta.title}', skipping: {e}"
-                    )
-                    self.db.set_failed(
-                        self.downloadable.source, "track", self.meta.info.id
-                    )
+                await self.downloadable.download(self.download_path, callback)
+            return True
+        except Exception as e:
+            logger.error(f"Error downloading track '{self.meta.title}'{label}: {e}")
+            return False
+
+    async def _retry_lower_quality(self) -> bool:
+        """Try each quality below the requested one until a download succeeds.
+
+        Some streams are broken server-side for a single quality only (e.g. the
+        Qobuz CDN closing the connection after 1 byte for certain hi-res files),
+        while the lower quality versions of the same track download fine.
+        """
+        if self.client is None or self.item_id is None or not self.quality:
+            return False
+
+        try:
+            failed_size = await self.downloadable.size()
+        except Exception:
+            failed_size = None
+
+        min_quality = 1 if self.client.source == "qobuz" else 0
+        for q in range(self.quality - 1, min_quality - 1, -1):
+            try:
+                downloadable = await self.client.get_downloadable(self.item_id, q)
+                size = await downloadable.size()
+            except Exception as e:
+                logger.warning(
+                    f"Quality {q} not available for track '{self.meta.title}': {e}"
+                )
+                continue
+
+            if failed_size and size == failed_size:
+                # This quality is not offered, so the API served the same file
+                logger.debug(
+                    f"Quality {q} of track '{self.meta.title}' is the file that failed"
+                )
+                continue
+
+            logger.warning(f"Retrying track '{self.meta.title}' at quality {q}")
+            self._remove_partial_file()
+            self.downloadable = downloadable
+            self._set_download_path()  # the extension may change (e.g. flac -> mp3)
+            if await self._try_download(f" (quality {q})"):
+                return True
+            failed_size = size
+
+        return False
+
+    def _remove_partial_file(self):
+        try:
+            if os.path.isfile(self.download_path):
+                os.remove(self.download_path)
+        except OSError as e:
+            logger.debug(f"Could not remove partial file {self.download_path}: {e}")
 
     async def postprocess(self):
         if self.is_single:
             remove_title(self.meta.title)
+
+        if self.failed:
+            return
 
         await tag_file(self.download_path, self.meta, self.cover_path)
         if self.config.session.conversion.enabled:
@@ -168,6 +225,9 @@ class PendingTrack(Pending):
             folder,
             self.cover_path,
             self.db,
+            client=self.client,
+            item_id=self.id,
+            quality=quality,
         )
 
 
@@ -246,6 +306,9 @@ class PendingSingle(Pending):
             embedded_cover_path,
             self.db,
             is_single=True,
+            client=self.client,
+            item_id=self.id,
+            quality=quality,
         )
 
     def _format_folder(self, meta: AlbumMetadata) -> str:
