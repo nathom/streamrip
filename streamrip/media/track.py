@@ -30,6 +30,8 @@ class Track(Media):
     # change?
     download_path: str = ""
     is_single: bool = False
+    client: Client | None = None
+    quality: int | None = None
 
     async def preprocess(self):
         self._set_download_path()
@@ -47,15 +49,22 @@ class Track(Media):
             ) as callback:
                 try:
                     await self.downloadable.download(self.download_path, callback)
-                    retry = False
+                    return
                 except Exception as e:
-                    logger.error(
+                    self._cleanup_partial_file()
+                    logger.warning(
                         f"Error downloading track '{self.meta.title}', retrying: {e}"
                     )
-                    retry = True
 
-            if not retry:
-                return
+            # Retry once at the same quality (refreshing signed URL if client is available)
+            if self.client is not None and self.quality is not None:
+                try:
+                    self.downloadable = await self.client.get_downloadable(
+                        self.meta.info.id, self.quality
+                    )
+                    self._set_download_path()
+                except Exception as e:
+                    logger.debug(f"Could not refresh downloadable for retry: {e}")
 
             with get_progress_callback(
                 self.config.session.cli.progress_bars,
@@ -64,13 +73,49 @@ class Track(Media):
             ) as callback:
                 try:
                     await self.downloadable.download(self.download_path, callback)
+                    return
                 except Exception as e:
-                    logger.error(
-                        f"Persistent error downloading track '{self.meta.title}', skipping: {e}"
+                    self._cleanup_partial_file()
+                    last_err = e
+
+            # Fall back to lower quality streams if CDN object is broken/truncated
+            if self.client is not None and self.quality is not None and self.quality > 1:
+                for fallback_q in range(self.quality - 1, 0, -1):
+                    logger.warning(
+                        f"Falling back to quality {fallback_q} for track '{self.meta.title}' after stream error: {last_err}"
                     )
-                    self.db.set_failed(
-                        self.downloadable.source, "track", self.meta.info.id
-                    )
+                    try:
+                        self.downloadable = await self.client.get_downloadable(
+                            self.meta.info.id, fallback_q
+                        )
+                        self.quality = fallback_q
+                        self._set_download_path()
+                        with get_progress_callback(
+                            self.config.session.cli.progress_bars,
+                            await self.downloadable.size(),
+                            f"Track {self.meta.tracknumber} (q{fallback_q})",
+                        ) as callback:
+                            await self.downloadable.download(
+                                self.download_path, callback
+                            )
+                            return
+                    except Exception as e:
+                        self._cleanup_partial_file()
+                        last_err = e
+
+            logger.error(
+                f"Persistent error downloading track '{self.meta.title}', skipping: {last_err}"
+            )
+            self.db.set_failed(
+                self.downloadable.source, "track", self.meta.info.id
+            )
+
+    def _cleanup_partial_file(self):
+        try:
+            if self.download_path and os.path.exists(self.download_path):
+                os.remove(self.download_path)
+        except OSError:
+            pass
 
     async def postprocess(self):
         if self.is_single:
@@ -168,6 +213,8 @@ class PendingTrack(Pending):
             folder,
             self.cover_path,
             self.db,
+            client=self.client,
+            quality=quality,
         )
 
 
@@ -246,6 +293,8 @@ class PendingSingle(Pending):
             embedded_cover_path,
             self.db,
             is_single=True,
+            client=self.client,
+            quality=quality,
         )
 
     def _format_folder(self, meta: AlbumMetadata) -> str:
