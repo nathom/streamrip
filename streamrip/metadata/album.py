@@ -50,6 +50,7 @@ class AlbumMetadata:
     grouping: str | None = None
     lyrics: str | None = None
     purchase_date: str | None = None
+    upc: str | None = None
 
     def get_genres(self) -> str:
         return ", ".join(self.genre)
@@ -88,6 +89,7 @@ class AlbumMetadata:
         genres = list(set(genre_clean.findall("/".join(genre))))
         date = resp.get("release_date_original") or resp.get("release_date")
         year = date[:4] if date is not None else "Unknown"
+        upc = resp.get("upc")
 
         _copyright = resp.get("copyright", "")
 
@@ -156,6 +158,7 @@ class AlbumMetadata:
             lyrics=None,
             purchase_date=None,
             tracktotal=tracktotal,
+            upc=upc
         )
 
     @classmethod
