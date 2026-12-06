@@ -40,6 +40,7 @@ MP4_KEYS = (
     None,
     None,
     "----:com.apple.iTunes:ISRC",
+    None,
 )
 
 MP3_KEYS = (
@@ -64,6 +65,7 @@ MP3_KEYS = (
     None,
     None,
     id3.TSRC,
+    None,
 )
 
 METADATA_TYPES = (
@@ -88,6 +90,7 @@ METADATA_TYPES = (
     "disctotal",
     "date",
     "isrc",
+    "ITUNESADVISORY",
 )
 
 
@@ -184,10 +187,13 @@ class Container(Enum):
             "composer",
             "isrc",
             "lyrics",
+            "ITUNESADVISORY",
         }
         if attr in in_trackmetadata:
             if attr == "album":
                 return meta.album.album
+            elif attr == "ITUNESADVISORY":
+                return "1" if meta.info.explicit else None
             val = getattr(meta, attr)
             if val is None:
                 return None
