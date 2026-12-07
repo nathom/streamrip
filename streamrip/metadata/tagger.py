@@ -40,6 +40,7 @@ MP4_KEYS = (
     None,
     None,
     "----:com.apple.iTunes:ISRC",
+    None,
 )
 
 MP3_KEYS = (
@@ -64,6 +65,7 @@ MP3_KEYS = (
     None,
     None,
     id3.TSRC,
+    None,
 )
 
 METADATA_TYPES = (
@@ -88,6 +90,7 @@ METADATA_TYPES = (
     "disctotal",
     "date",
     "isrc",
+    "upc",
 )
 
 
@@ -197,6 +200,8 @@ class Container(Enum):
                 return meta.album.get_genres()
             elif attr == "copyright":
                 return meta.album.get_copyright()
+            elif attr == "upc":
+                return str(meta.album.upc) if meta.album.upc else None
             val = getattr(meta.album, attr)
             if val is None:
                 return None
