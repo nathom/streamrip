@@ -100,7 +100,21 @@ class TidalClient(Client):
                     )
                     resp["items"].extend(items_resp["items"])
 
-            item["tracks"] = [item["item"] for item in resp["items"]]
+            # An album or playlist can list music videos alongside its tracks
+            # (an iTunes-era deluxe edition, say: 23 tracks, 25 items). A video
+            # has its own id space and 404s on /tracks/<id>, so treating it as
+            # a track logged an error and a "failed download" for something
+            # that was never an audio track -- one `rip repair` could not fix.
+            item["tracks"] = [
+                entry["item"]
+                for entry in resp["items"]
+                if entry.get("type", "track") != "video"
+            ]
+            skipped = len(resp["items"]) - len(item["tracks"])
+            if skipped:
+                logger.debug(
+                    "TIDAL: skipping %d video item(s) in %s %s", skipped, media_type, item_id
+                )
         elif media_type == "artist":
             logger.debug("filtering eps")
             album_resp, ep_resp = await asyncio.gather(
