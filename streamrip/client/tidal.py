@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -7,15 +8,15 @@ import math
 import re
 import secrets
 import time
-from json import JSONDecodeError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from xml.etree import ElementTree
 
 import aiohttp
 
 from ..config import Config
 from ..exceptions import AuthenticationError, NonStreamableError
 from .client import Client
-from .downloadable import TidalDownloadable
+from .downloadable import TidalDashDownloadable, TidalDownloadable, format_dash_number
 
 logger = logging.getLogger("streamrip")
 
@@ -34,6 +35,15 @@ PKCE_CLIENT_SECRET = base64.b64decode(
     "eGV1UG1ZN25icFo5SUliTEFjUTkzc2hrYTFWTmhlVUFxTjZJY3N6alRHOD0="
 ).decode("iso-8859-1")
 PKCE_SCOPE = "r_usr+w_usr+w_sub"
+_ALLOWED_CODECS = ("flac", "mqa", "aac", "mp4a.40.2")
+_SUPPORTED_MANIFEST_TYPES = (
+    "application/json",
+    "application/vnd.tidal.bts",
+    "application/vnd.tidal.emu",
+    "application/dash+xml",
+)
+_DASH_MAX_SEGMENTS = 10_000
+_DASH_FORBIDDEN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 STREAM_URL_REGEX = re.compile(
     r"#EXT-X-STREAM-INF:BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+,CODECS=\"(?!jpeg)[^\"]+\",RESOLUTION=\d+x\d+\n(.+)"
 )
@@ -58,6 +68,184 @@ def _token_expiry(data: dict) -> float:
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
         raise AuthenticationError("Tidal returned an invalid token expiry.")
     return time.time() + seconds
+
+
+def _validate_media_url(value: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError
+    if "@" in parsed.netloc:
+        raise ValueError
+
+
+def _dash_local_name(tag: object) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _dash_elements(
+    element: ElementTree.Element, name: str
+) -> list[ElementTree.Element]:
+    return [node for node in element.iter() if _dash_local_name(node.tag) == name]
+
+
+def _dash_direct_children(
+    element: ElementTree.Element, name: str
+) -> list[ElementTree.Element]:
+    return [node for node in list(element) if _dash_local_name(node.tag) == name]
+
+
+def _dash_path(
+    root: ElementTree.Element, target: ElementTree.Element
+) -> list[ElementTree.Element]:
+    if root is target:
+        return [root]
+    for child in list(root):
+        path = _dash_path(child, target)
+        if path:
+            return [root, *path]
+    return []
+
+
+def _parse_dash_manifest(raw: str) -> dict:
+    if len(raw) > 1_000_000 or _DASH_FORBIDDEN.search(raw):
+        raise NonStreamableError("Tidal returned an invalid playback manifest.")
+    try:
+        root = ElementTree.fromstring(raw)
+    except (ElementTree.ParseError, ValueError, RecursionError):
+        raise NonStreamableError(
+            "Tidal returned an invalid playback manifest."
+        ) from None
+    if _dash_local_name(root.tag) != "MPD":
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    if _dash_elements(root, "ContentProtection"):
+        raise NonStreamableError("Tidal returned unsupported manifest protection.")
+    representations = _dash_elements(root, "Representation")
+    if len(representations) != 1:
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    representation = representations[0]
+    templates = _dash_elements(representation, "SegmentTemplate")
+    if not templates:
+        templates = _dash_elements(root, "SegmentTemplate")
+    if len(templates) != 1:
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    template = templates[0]
+    timelines = _dash_elements(template, "SegmentTimeline")
+    if len(timelines) != 1:
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    initialization = template.get("initialization")
+    media = template.get("media")
+    if (
+        not isinstance(initialization, str)
+        or not initialization.strip()
+        or not isinstance(media, str)
+        or not media.strip()
+    ):
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    try:
+        start_number = int(template.get("startNumber", "1"))
+    except (TypeError, ValueError):
+        raise NonStreamableError(
+            "Tidal returned an invalid playback manifest."
+        ) from None
+    if start_number < 0:
+        raise NonStreamableError("Tidal returned an invalid playback manifest.")
+    try:
+        sample_media = format_dash_number(media.strip(), start_number)
+    except (TypeError, ValueError):
+        raise NonStreamableError(
+            "Tidal returned an invalid playback manifest."
+        ) from None
+    if sample_media == media.strip() or "$" in sample_media:
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    segments = _dash_direct_children(timelines[0], "S")
+    if not segments:
+        raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    segments_count = 0
+    for segment in segments:
+        try:
+            repeat = int(segment.get("r", "0"))
+        except (TypeError, ValueError):
+            raise NonStreamableError(
+                "Tidal returned an invalid playback manifest."
+            ) from None
+        if repeat < 0:
+            raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+        segments_count += repeat + 1
+        if segments_count > _DASH_MAX_SEGMENTS:
+            raise NonStreamableError("Tidal returned an unsupported DASH manifest.")
+    path = _dash_path(root, representation) or [root, representation]
+    codec = representation.get("codecs")
+    if not isinstance(codec, str) or not codec.strip():
+        for node in path:
+            if _dash_local_name(node.tag) == "AdaptationSet":
+                codec = node.get("codecs")
+                break
+    if not isinstance(codec, str) or not codec.strip():
+        raise NonStreamableError("Tidal returned an invalid playback manifest.")
+    codec = codec.strip().lower()
+    if codec not in _ALLOWED_CODECS:
+        raise NonStreamableError("Tidal returned an unsupported audio codec.")
+    base = ""
+    for node in path:
+        bases = _dash_direct_children(node, "BaseURL")
+        if bases and bases[0].text and bases[0].text.strip():
+            base = urljoin(base, bases[0].text.strip())
+    try:
+        initialization_url = urljoin(base, initialization.strip())
+        media_template = urljoin(base, media.strip()) if base else media.strip()
+        sample_url = format_dash_number(media_template, start_number)
+        _validate_media_url(initialization_url)
+        _validate_media_url(sample_url)
+    except (TypeError, ValueError):
+        raise NonStreamableError(
+            "Tidal returned an invalid playback manifest."
+        ) from None
+    return {
+        "kind": "dash",
+        "initialization": initialization_url,
+        "media_template": media_template,
+        "start_number": start_number,
+        "segments_count": segments_count,
+        "codec": codec,
+    }
+
+
+def _audio_manifest(resp: dict) -> dict:
+    if "manifest" not in resp:
+        raise NonStreamableError("Tidal playback manifest missing.")
+    try:
+        raw = base64.b64decode(resp["manifest"], validate=True).decode("utf-8-sig")
+        mime = resp.get("manifestMimeType")
+        if mime is not None and mime not in _SUPPORTED_MANIFEST_TYPES:
+            raise NonStreamableError("Tidal returned an unsupported manifest type.")
+        if mime == "application/dash+xml":
+            if not raw.lstrip().startswith("<"):
+                raise NonStreamableError("Tidal returned an invalid playback manifest.")
+            return _parse_dash_manifest(raw)
+        if raw.lstrip().startswith("<"):
+            raise NonStreamableError("Tidal returned an unsupported XML manifest.")
+        manifest = json.loads(raw)
+        if not isinstance(manifest, dict):
+            raise ValueError
+        if manifest.get("restrictions"):
+            raise NonStreamableError("Tidal playback denied by manifest restrictions.")
+        urls = manifest.get("urls")
+        if not isinstance(urls, list) or not urls or not isinstance(urls[0], str):
+            raise ValueError
+        _validate_media_url(urls[0])
+        codec = manifest.get("codecs")
+        if not isinstance(codec, str) or not codec:
+            raise ValueError
+        if codec.lower() not in _ALLOWED_CODECS:
+            raise NonStreamableError("Tidal returned an unsupported audio codec.")
+        return {**manifest, "kind": "direct"}
+    except (TypeError, ValueError, binascii.Error, RecursionError):
+        pass
+    raise NonStreamableError("Tidal returned an invalid playback manifest.")
 
 
 class TidalClient(Client):
@@ -194,16 +382,21 @@ class TidalClient(Client):
             headers={"x-tidal-token": self._active_client_id()},
         )
         logger.debug(resp)
-        try:
-            manifest = json.loads(base64.b64decode(resp["manifest"]).decode("utf-8"))
-        except KeyError:
-            raise Exception(resp["userMessage"])
-        except JSONDecodeError:
-            logger.warning(
-                f"Failed to get manifest for {track_id}. Retrying with lower quality."
+        if not isinstance(resp, dict):
+            raise NonStreamableError("Tidal returned invalid playback data.")
+        if resp.get("restrictions") or resp.get("status") == 403:
+            raise NonStreamableError("Tidal playback denied.")
+        manifest = _audio_manifest(resp)
+        if manifest["kind"] == "dash":
+            return TidalDashDownloadable(
+                self.session,
+                initialization=manifest["initialization"],
+                media_template=manifest["media_template"],
+                start_number=manifest["start_number"],
+                segments_count=manifest["segments_count"],
+                codec=manifest["codec"],
+                restrictions=manifest.get("restrictions"),
             )
-            return await self.get_downloadable(track_id, quality - 1)
-
         logger.debug(manifest)
         enc_key = manifest.get("keyId")
         if manifest.get("encryptionType") == "NONE":

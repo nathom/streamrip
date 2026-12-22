@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from abc import ABC, abstractmethod
@@ -28,6 +29,22 @@ logger = logging.getLogger("streamrip")
 
 
 BLOWFISH_SECRET = "g4el58wc0zvf9na1"
+_DASH_NUMBER = re.compile(r"\$Number(?:%0(\d{1,2})d)?\$")
+_DASH_CONCURRENCY = 8
+
+
+def format_dash_number(template: str, number: int) -> str:
+    """Format a Tidal DASH `$Number$` or `$Number%0Nd$` media template."""
+
+    def replace(match: re.Match) -> str:
+        width = match.group(1)
+        if width is None:
+            return str(number)
+        if not 1 <= int(width) <= 20:
+            raise ValueError("Invalid DASH segment number width")
+        return str(number).zfill(int(width))
+
+    return _DASH_NUMBER.sub(replace, template)
 
 
 def generate_temp_path(url: str):
@@ -304,6 +321,148 @@ class TidalDownloadable(Downloadable):
         async with aiofiles.open(in_path, "rb") as enc_file:
             dec_bytes = decryptor.decrypt(await enc_file.read())
             return dec_bytes
+
+
+class TidalDashDownloadable(Downloadable):
+    """Tidal segmented DASH offer (HiRes FLAC or lossless)."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        initialization: str,
+        media_template: str,
+        start_number: int,
+        segments_count: int,
+        codec: str,
+        restrictions=None,
+    ):
+        if restrictions:
+            raise NonStreamableError("Tidal playback denied by manifest restrictions.")
+        codec = codec.lower()
+        if codec not in ("flac", "mqa", "aac", "mp4a.40.2"):
+            raise NonStreamableError("Tidal returned an unsupported audio codec.")
+        if (
+            not isinstance(initialization, str)
+            or not initialization
+            or not isinstance(media_template, str)
+            or not media_template
+            or not isinstance(start_number, int)
+            or start_number < 0
+            or not isinstance(segments_count, int)
+            or segments_count < 1
+        ):
+            raise NonStreamableError("Tidal playback URL missing.")
+        self.session = session
+        self.source = "tidal"
+        self.codec = codec
+        self.extension = "flac" if codec in ("flac", "mqa") else "m4a"
+        self.url = initialization
+        self.initialization = initialization
+        self.media_template = media_template
+        self.start_number = start_number
+        self.segments_count = segments_count
+        self._size = None
+
+    def _segment_urls(self) -> list[str]:
+        return [
+            format_dash_number(self.media_template, number)
+            for number in range(
+                self.start_number, self.start_number + self.segments_count
+            )
+        ]
+
+    async def size(self) -> int | None:
+        return None
+
+    async def _download(self, path: str, callback):
+        parent = os.path.dirname(os.path.abspath(path)) or os.curdir
+        with tempfile.TemporaryDirectory(
+            prefix=".streamrip-dash-", dir=parent
+        ) as stage:
+            urls = [self.initialization, *self._segment_urls()]
+            parts = [os.path.join(stage, f"part-{i:05d}") for i in range(len(urls))]
+            semaphore = asyncio.Semaphore(_DASH_CONCURRENCY)
+
+            async def fetch(part: str, url: str):
+                async with semaphore:
+                    try:
+                        async with self.session.get(url) as response:
+                            response.raise_for_status()
+                            async with aiofiles.open(part, "wb") as audio:
+                                async for chunk in response.content.iter_chunked(
+                                    128 * 1024
+                                ):
+                                    await audio.write(chunk)
+                                    callback(len(chunk))
+                    except aiohttp.ClientResponseError as error:
+                        raise NonStreamableError(
+                            f"Tidal DASH media request failed (HTTP {error.status})."
+                        ) from None
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        raise NonStreamableError(
+                            "Tidal DASH media request failed."
+                        ) from None
+
+            tasks = [
+                asyncio.create_task(fetch(part, url)) for part, url in zip(parts, urls)
+            ]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            joined = os.path.join(stage, "joined.mp4")
+            await asyncio.to_thread(_join_dash_parts, parts, joined)
+            staged = os.path.join(stage, "output")
+            await _remux_dash(joined, staged, self.extension)
+            os.replace(staged, path)
+
+
+def _join_dash_parts(parts: list[str], out: str) -> None:
+    with open(out, "wb") as destination:
+        for part in parts:
+            with open(part, "rb") as source:
+                shutil.copyfileobj(source, destination)
+
+
+async def _remux_dash(joined: str, out: str, extension: str) -> None:
+    if shutil.which("ffmpeg") is None:
+        raise NonStreamableError("FFmpeg is required to assemble Tidal DASH audio.")
+    format_name = "flac" if extension == "flac" else "ipod"
+    command = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        joined,
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "copy",
+        "-f",
+        format_name,
+        out,
+    ]
+    process = await asyncio.to_thread(
+        subprocess.run,
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if process.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
+        raise NonStreamableError(
+            f"FFmpeg could not assemble Tidal DASH audio (exit {process.returncode})."
+        )
 
 
 class SoundcloudDownloadable(Downloadable):
