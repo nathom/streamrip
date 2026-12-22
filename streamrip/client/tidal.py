@@ -1,15 +1,19 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
+import math
 import re
+import secrets
 import time
 from json import JSONDecodeError
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
 
 from ..config import Config
-from ..exceptions import NonStreamableError
+from ..exceptions import AuthenticationError, NonStreamableError
 from .client import Client
 from .downloadable import TidalDownloadable
 
@@ -23,6 +27,13 @@ CLIENT_SECRET = base64.b64decode(
     "MU5tNUFmREFqeHJnSkZKYktOV0xlQXlLR1ZHbUlOdVhQUExIVlhBdnhBZz0=",
 ).decode("iso-8859-1")
 AUTH = aiohttp.BasicAuth(login=CLIENT_ID, password=CLIENT_SECRET)
+PKCE_AUTHORIZE_URL = "https://login.tidal.com/authorize"
+PKCE_REDIRECT_URI = "https://tidal.com/android/login/auth"
+PKCE_CLIENT_ID = base64.b64decode("NkJEU1JkcEs5aHFFQlRnVQ==").decode("iso-8859-1")
+PKCE_CLIENT_SECRET = base64.b64decode(
+    "eGV1UG1ZN25icFo5SUliTEFjUTkzc2hrYTFWTmhlVUFxTjZJY3N6alRHOD0="
+).decode("iso-8859-1")
+PKCE_SCOPE = "r_usr+w_usr+w_sub"
 STREAM_URL_REGEX = re.compile(
     r"#EXT-X-STREAM-INF:BANDWIDTH=\d+,AVERAGE-BANDWIDTH=\d+,CODECS=\"(?!jpeg)[^\"]+\",RESOLUTION=\d+x\d+\n(.+)"
 )
@@ -33,6 +44,20 @@ QUALITY_MAP = {
     2: "LOSSLESS",  # CD Quality
     3: "HI_RES_LOSSLESS",  # HiRes FLAC
 }
+
+
+def _required_text(data: dict, key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise AuthenticationError("Tidal returned an invalid login response.")
+    return value
+
+
+def _token_expiry(data: dict) -> float:
+    seconds = data.get("expires_in")
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+        raise AuthenticationError("Tidal returned an invalid token expiry.")
+    return time.time() + seconds
 
 
 class TidalClient(Client):
@@ -48,19 +73,25 @@ class TidalClient(Client):
         self.rate_limiter = self.get_rate_limiter(
             config.session.downloads.requests_per_minute,
         )
+        self._pkce_verifier: str | None = None
+        self._pkce_unique_key: str | None = None
 
     async def login(self):
+        self.logged_in = False
         self.session = await self.get_session(
             verify_ssl=self.global_config.session.downloads.verify_ssl
         )
         c = self.config
         if not c.access_token:
-            raise Exception("Access token not found in config.")
+            raise AuthenticationError("Access token not found in config.")
+        try:
+            expiry = float(c.token_expiry)
+            if not math.isfinite(expiry):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise AuthenticationError("Tidal session invalid. Sign in again.") from None
 
-        self.token_expiry = float(c.token_expiry)
-        self.refresh_token = c.refresh_token
-
-        if self.token_expiry - time.time() < 86400:  # 1 day
+        if expiry - time.time() < 86400:  # 1 day
             await self._refresh_access_token()
         else:
             await self._login_by_access_token(c.access_token, c.user_id)
@@ -160,7 +191,7 @@ class TidalClient(Client):
         resp = await self._api_request(
             f"tracks/{track_id}/playbackinfo",
             params,
-            headers={"x-tidal-token": CLIENT_ID},
+            headers={"x-tidal-token": self._active_client_id()},
         )
         logger.debug(resp)
         try:
@@ -214,6 +245,26 @@ class TidalClient(Client):
 
     # ---------- Login Utilities ---------------
 
+    async def _session_info(self, token: str) -> tuple[object, str]:
+        headers = {"authorization": f"Bearer {token}"}
+        async with self.session.get(f"{BASE}/sessions", headers=headers) as resp:
+            if resp.status in (401, 403):
+                raise AuthenticationError("Tidal session invalid or expired.")
+            if resp.status == 429 or resp.status >= 500:
+                raise ConnectionError("Tidal login service unavailable.")
+            if resp.status != 200:
+                raise AuthenticationError("Tidal login failed.")
+            data = await resp.json()
+        if not isinstance(data, dict):
+            raise AuthenticationError("Tidal returned an invalid login response.")
+        user_id = data.get("userId")
+        country_code = data.get("countryCode")
+        if not user_id or isinstance(user_id, bool):
+            raise AuthenticationError("Tidal returned an invalid user.")
+        if not isinstance(country_code, str) or not country_code:
+            raise AuthenticationError("Tidal returned an invalid login response.")
+        return user_id, country_code
+
     async def _login_by_access_token(self, token: str, user_id: str):
         """Login using the access token.
 
@@ -222,70 +273,81 @@ class TidalClient(Client):
         :param token: access token
         :param user_id: To verify that the user is correct
         """
-        headers = {"authorization": f"Bearer {token}"}  # temporary
-        async with self.session.get(
-            "https://api.tidal.com/v1/sessions",
-            headers=headers,
-        ) as _resp:
-            resp = await _resp.json()
-
-        if resp.get("status", 200) != 200:
-            raise Exception(f"Login failed {resp}")
-
-        if str(resp.get("userId")) != str(user_id):
-            raise Exception(f"User id mismatch {resp['userId']} v {user_id}")
+        remote_user_id, country_code = await self._session_info(token)
+        if str(remote_user_id) != str(user_id):
+            raise AuthenticationError("Tidal session belongs to a different user.")
 
         c = self.config
-        c.user_id = resp["userId"]
-        c.country_code = resp["countryCode"]
+        c.user_id = remote_user_id
+        c.country_code = country_code
         c.access_token = token
         self._update_authorization_from_config()
 
-    async def _get_login_link(self) -> str:
-        data = {
-            "client_id": CLIENT_ID,
-            "scope": "r_usr+w_usr+w_sub",
+    def _get_pkce_login_link(self) -> str:
+        verifier = secrets.token_urlsafe(32)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        unique_key = secrets.token_hex(8)
+        self._pkce_verifier = verifier
+        self._pkce_unique_key = unique_key
+        params = {
+            "response_type": "code",
+            "redirect_uri": PKCE_REDIRECT_URI,
+            "client_id": PKCE_CLIENT_ID,
+            "lang": "EN",
+            "appMode": "android",
+            "client_unique_key": unique_key,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "restrict_signup": "true",
         }
-        resp = await self._api_post(f"{AUTH_URL}/device_authorization", data)
+        return f"{PKCE_AUTHORIZE_URL}?{urlencode(params)}"
 
-        if resp.get("status", 200) != 200:
-            raise Exception(f"Device authorization failed {resp}")
+    async def _exchange_pkce_code(self, redirect_url: str) -> dict:
+        if not self._pkce_verifier or not self._pkce_unique_key:
+            raise AuthenticationError("Start Tidal login again.")
+        parsed = urlsplit(redirect_url)
+        code = parse_qs(parsed.query).get("code")
+        if parsed.scheme != "https" or not code or not code[0].strip():
+            raise AuthenticationError("Tidal login link was invalid. Try again.")
+        if not hasattr(self, "session"):
+            self.session = await self.get_session(
+                verify_ssl=self.global_config.session.downloads.verify_ssl
+            )
+        data = {
+            "code": code[0],
+            "client_id": PKCE_CLIENT_ID,
+            "grant_type": "authorization_code",
+            "redirect_uri": PKCE_REDIRECT_URI,
+            "scope": PKCE_SCOPE,
+            "code_verifier": self._pkce_verifier,
+            "client_unique_key": self._pkce_unique_key,
+        }
+        resp = await self._api_post(f"{AUTH_URL}/token", data)
+        access = _required_text(resp, "access_token")
+        refresh = _required_text(resp, "refresh_token")
+        expiry = _token_expiry(resp)
+        user_id, country_code = await self._session_info(access)
+        return {
+            "user_id": user_id,
+            "country_code": country_code,
+            "access_token": access,
+            "refresh_token": refresh,
+            "token_expiry": expiry,
+        }
 
-        device_code = resp["deviceCode"]
-        return f"https://{device_code}"
+    def _active_client_id(self) -> str:
+        if self.config.auth_type == "pkce":
+            return PKCE_CLIENT_ID
+        return CLIENT_ID
 
     def _update_authorization_from_config(self):
         self.session.headers.update(
             {"authorization": f"Bearer {self.config.access_token}"},
         )
-
-    async def _get_auth_status(self, device_code) -> tuple[int, dict[str, int | str]]:
-        """Check if the user has logged in inside the browser.
-
-        returns (status, authentication info)
-        """
-        data = {
-            "client_id": CLIENT_ID,
-            "device_code": device_code,
-            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            "scope": "r_usr+w_usr+w_sub",
-        }
-        logger.debug("Checking with %s", data)
-        resp = await self._api_post(f"{AUTH_URL}/token", data, AUTH)
-
-        if "status" in resp and resp["status"] != 200:
-            if resp["status"] == 400 and resp["sub_status"] == 1002:
-                return 2, {}
-            else:
-                return 1, {}
-
-        ret = {}
-        ret["user_id"] = resp["user"]["userId"]
-        ret["country_code"] = resp["user"]["countryCode"]
-        ret["access_token"] = resp["access_token"]
-        ret["refresh_token"] = resp["refresh_token"]
-        ret["token_expiry"] = resp["expires_in"] + time.time()
-        return 0, ret
 
     async def _refresh_access_token(self):
         """Refresh the access token given a refresh token.
@@ -293,50 +355,61 @@ class TidalClient(Client):
         The access token expires in a week, so it must be refreshed.
         Requires a refresh token.
         """
-        data = {
-            "client_id": CLIENT_ID,
-            "refresh_token": self.refresh_token,
-            "grant_type": "refresh_token",
-            "scope": "r_usr+w_usr+w_sub",
-        }
-        resp = await self._api_post(f"{AUTH_URL}/token", data, AUTH)
-
-        if resp.get("status", 200) != 200:
-            raise Exception("Refresh failed")
+        if self.config.auth_type == "pkce":
+            data = {
+                "client_id": PKCE_CLIENT_ID,
+                "client_secret": PKCE_CLIENT_SECRET,
+                "refresh_token": self.config.refresh_token,
+                "grant_type": "refresh_token",
+            }
+            resp = await self._api_post(f"{AUTH_URL}/token", data)
+        else:
+            data = {
+                "client_id": CLIENT_ID,
+                "refresh_token": self.config.refresh_token,
+                "grant_type": "refresh_token",
+                "scope": "r_usr+w_usr+w_sub",
+            }
+            resp = await self._api_post(f"{AUTH_URL}/token", data, AUTH)
 
         c = self.config
-        c.access_token = resp["access_token"]
-        c.token_expiry = resp["expires_in"] + time.time()
+        access = _required_text(resp, "access_token")
+        refresh = (
+            _required_text(resp, "refresh_token")
+            if resp.get("refresh_token") is not None
+            else c.refresh_token
+        )
+        c.access_token = access
+        c.refresh_token = refresh
+        c.token_expiry = _token_expiry(resp)
         self._update_authorization_from_config()
 
-    async def _get_device_code(self) -> tuple[str, str]:
-        """Get the device code that will be used to log in on the browser."""
-        if not hasattr(self, "session"):
-            self.session = await self.get_session()
-
-        data = {
-            "client_id": CLIENT_ID,
-            "scope": "r_usr+w_usr+w_sub",
-        }
-        resp = await self._api_post(f"{AUTH_URL}/device_authorization", data)
-
-        if resp.get("status", 200) != 200:
-            raise Exception(f"Device authorization failed {resp}")
-
-        return resp["deviceCode"], resp["verificationUriComplete"]
+        file_config = self.global_config.file
+        file_config.tidal.access_token = access
+        file_config.tidal.refresh_token = refresh
+        file_config.tidal.token_expiry = c.token_expiry
+        file_config.set_modified()
 
     # ---------- API Request Utilities ---------------
 
     async def _api_post(self, url, data, auth: aiohttp.BasicAuth | None = None) -> dict:
-        """Post to the Tidal API. Status not checked!
-
-        :param url:
-        :param data:
-        :param auth:
-        """
+        """Post to the Tidal API."""
         async with self.rate_limiter:
             async with self.session.post(url, data=data, auth=auth) as resp:
-                return await resp.json()
+                status = resp.status
+                try:
+                    body = await resp.json()
+                except Exception:
+                    body = None
+        if status in (401, 403) or (
+            isinstance(body, dict) and body.get("error") == "access_denied"
+        ):
+            raise AuthenticationError("Tidal login denied.")
+        if status == 429 or status >= 500:
+            raise ConnectionError("Tidal login service unavailable.")
+        if status != 200 or not isinstance(body, dict):
+            raise AuthenticationError("Tidal login failed.")
+        return body
 
     async def _api_request(
         self, path: str, params=None, base: str = BASE, headers=None

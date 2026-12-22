@@ -1,10 +1,8 @@
-import asyncio
 import hashlib
 import logging
-import time
 from abc import ABC, abstractmethod
 
-from click import launch
+from click import Abort, launch
 from rich.prompt import Prompt
 
 from ..client import Client, DeezerClient, QobuzClient, SoundcloudClient, TidalClient
@@ -13,6 +11,13 @@ from ..console import console
 from ..exceptions import AuthenticationError, MissingCredentialsError
 
 logger = logging.getLogger("streamrip")
+
+
+def _ask_credential(prompt: str, *, password: bool = False) -> str:
+    try:
+        return Prompt.ask(prompt, password=password)
+    except EOFError:
+        raise Abort() from None
 
 
 class CredentialPrompter(ABC):
@@ -91,43 +96,35 @@ class QobuzPrompter(CredentialPrompter):
 
 
 class TidalPrompter(CredentialPrompter):
-    timeout_s: int = 600  # 5 mins to login
     client: TidalClient
 
     def has_creds(self) -> bool:
         return len(self.config.session.tidal.access_token) > 0
 
     async def prompt_and_login(self):
-        device_code, uri = await self.client._get_device_code()
-        login_link = f"https://{uri}"
-
+        login_link = self.client._get_pkce_login_link()
         console.print(
-            f"Go to [blue underline]{login_link}[/blue underline] to log into Tidal within 5 minutes.",
+            "Open the Tidal login link, sign in, then copy the URL of the redirected "
+            "'Oops' page and paste it below.",
+        )
+        console.print(
+            login_link,
+            style="blue underline",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
         )
         launch(login_link)
-
-        start = time.time()
-        elapsed = 0.0
-        info = {}
-        while elapsed < self.timeout_s:
-            elapsed = time.time() - start
-            status, info = await self.client._get_auth_status(device_code)
-            if status == 2:
-                # pending
-                await asyncio.sleep(4)
-                continue
-            elif status == 0:
-                # successful
-                break
-            else:
-                raise Exception
+        redirect_url = _ask_credential("Paste the redirected 'Oops' page URL")
+        info = await self.client._exchange_pkce_code(redirect_url)
 
         c = self.config.session.tidal
-        c.user_id = info["user_id"]  # type: ignore
-        c.country_code = info["country_code"]  # type: ignore
-        c.access_token = info["access_token"]  # type: ignore
-        c.refresh_token = info["refresh_token"]  # type: ignore
-        c.token_expiry = info["token_expiry"]  # type: ignore
+        c.auth_type = "pkce"
+        c.user_id = info["user_id"]
+        c.country_code = info["country_code"]
+        c.access_token = info["access_token"]
+        c.refresh_token = info["refresh_token"]
+        c.token_expiry = info["token_expiry"]
 
         self.client._update_authorization_from_config()
         self.client.logged_in = True
@@ -145,6 +142,7 @@ class TidalPrompter(CredentialPrompter):
         cf.access_token = c.access_token
         cf.refresh_token = c.refresh_token
         cf.token_expiry = c.token_expiry
+        cf.auth_type = c.auth_type
         self.config.file.set_modified()
 
 
