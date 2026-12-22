@@ -15,7 +15,7 @@ from .downloadable import TidalDownloadable
 
 logger = logging.getLogger("streamrip")
 
-BASE = "https://api.tidalhifi.com/v1"
+BASE = "https://api.tidal.com/v1"
 AUTH_URL = "https://auth.tidal.com/v1/oauth2"
 
 CLIENT_ID = base64.b64decode("ZlgySnhkbW50WldLMGl4VA==").decode("iso-8859-1")
@@ -31,7 +31,7 @@ QUALITY_MAP = {
     0: "LOW",  # AAC
     1: "HIGH",  # AAC
     2: "LOSSLESS",  # CD Quality
-    3: "HI_RES",  # MQA
+    3: "HI_RES_LOSSLESS",  # HiRes FLAC
 }
 
 
@@ -158,7 +158,9 @@ class TidalClient(Client):
             "assetpresentation": "FULL",
         }
         resp = await self._api_request(
-            f"tracks/{track_id}/playbackinfopostpaywall", params
+            f"tracks/{track_id}/playbackinfo",
+            params,
+            headers={"x-tidal-token": CLIENT_ID},
         )
         logger.debug(resp)
         try:
@@ -336,7 +338,9 @@ class TidalClient(Client):
             async with self.session.post(url, data=data, auth=auth) as resp:
                 return await resp.json()
 
-    async def _api_request(self, path: str, params=None, base: str = BASE) -> dict:
+    async def _api_request(
+        self, path: str, params=None, base: str = BASE, headers=None
+    ) -> dict:
         """Handle Tidal API requests.
 
         :param path:
@@ -350,8 +354,11 @@ class TidalClient(Client):
         params["countryCode"] = self.config.country_code
         params["limit"] = 100
 
+        request_options = {"params": params}
+        if headers is not None:
+            request_options["headers"] = headers
         async with self.rate_limiter:
-            async with self.session.get(f"{base}/{path}", params=params) as resp:
+            async with self.session.get(f"{base}/{path}", **request_options) as resp:
                 if resp.status == 404:
                     logger.warning("TIDAL: track not found", resp)
                     raise NonStreamableError("TIDAL: Track not found")
