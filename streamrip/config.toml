@@ -39,7 +39,7 @@ app_id = ""
 secrets = []
 
 [tidal]
-# 0: 256kbps AAC, 1: 320kbps AAC, 2: 16/44.1 "HiFi" FLAC, 3: 24/44.1 "MQA" FLAC
+# 0: 256kbps AAC, 1: 320kbps AAC, 2: 16/44.1 "HiFi" FLAC, 3: HiRes FLAC
 quality = 3
 # This will download videos included in Video Albums.
 download_videos = true
@@ -49,6 +49,9 @@ user_id = ""
 country_code = ""
 access_token = ""
 refresh_token = ""
+# Authentication flow used by the stored token: "device" or "pkce".
+# New logins use PKCE; old configs without this key keep "device".
+auth_type = "pkce"
 # Tokens last 1 week after refresh. This is the Unix timestamp of the expiration
 # time. If you haven't used streamrip in more than a week, you may have to log
 # in again using `rip config --tidal`

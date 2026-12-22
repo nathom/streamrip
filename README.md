@@ -95,12 +95,17 @@ To set the maximum quality, use the `--quality` option to `0, 1, 2, 3, 4`:
 | 0          | 128 kbps MP3 or AAC   | Deezer, Tidal, SoundCloud (most of the time) |
 | 1          | 320 kbps MP3 or AAC   | Deezer, Tidal, Qobuz, SoundCloud (rarely)    |
 | 2          | 16 bit, 44.1 kHz (CD) | Deezer, Tidal, Qobuz, SoundCloud (rarely)    |
-| 3          | 24 bit, ≤ 96 kHz      | Tidal (MQA), Qobuz, SoundCloud (rarely)      |
+| 3          | 24 bit, ≤ 96 kHz      | Tidal (HiRes FLAC), Qobuz, SoundCloud (rarely) |
 | 4          | 24 bit, ≤ 192 kHz     | Qobuz                                        |
 
 ```bash
 rip --quality 3 url https://tidal.com/browse/album/147569387
 ```
+
+Tidal login uses OAuth2 PKCE: open the printed login link, sign in, and paste the
+redirected page URL into the prompt. Existing device-token configs keep working;
+clear the `[tidal]` token fields to sign in again with PKCE. Lossless Tidal
+material delivered as MPEG-DASH is remuxed with FFmpeg.
 
 > Using `4` is generally a waste of space. It is impossible for humans to perceive the difference between sampling rates higher than 44.1 kHz. It may be useful if you're processing/slowing down the audio.
 
