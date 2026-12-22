@@ -178,11 +178,14 @@ class TrackMetadata:
             "HIGH": 1,
             "LOSSLESS": 2,
             "HI_RES": 3,
+            "HI_RES_LOSSLESS": 3,
         }
 
         tidal_quality = track.get("audioQuality")
         if tidal_quality is not None:
-            quality = quality_map[tidal_quality]
+            # Unknown future tiers degrade to lossless rather than dropping
+            # the track (this KeyError used to fail whole albums).
+            quality = quality_map.get(tidal_quality, 2)
         else:
             quality = 0
 
